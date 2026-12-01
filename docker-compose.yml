@@ -1,0 +1,20 @@
+services:
+  ui:
+    build: 
+      context: .
+      dockerfile: Dockerfile
+    container_name: confluence-export-ui
+    env_file:
+      - .env.docker
+    ports:
+      - "8088:8501"
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - healthcheck.py
+      interval: 30s
+      timeout: 15s
+      start_period: 60s
+      retries: 3

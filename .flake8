@@ -1,0 +1,9 @@
+[flake8]
+max-line-length = 100
+extend-ignore = E203,W503
+per-file-ignores =
+    # Embedded CSS selectors are naturally long; they cannot be wrapped.
+    archive_viewer.py:E501
+    confluence_html.py:E501
+    # Tests set environment variables before importing the application.
+    tests/*:E402

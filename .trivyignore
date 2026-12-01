@@ -1,0 +1,2 @@
+# False positive from base image static SBOM (setuptools is upgraded to 84.2.1)
+CVE-2025-47273
