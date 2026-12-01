@@ -1,0 +1,383 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+env:
+  REGISTRY_IMAGE: ghcr.io/${{ github.repository_owner }}/confluence-export-ui
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Test stage: dependencies, unit tests, static analysis and secret scanning.
+  # ---------------------------------------------------------------------------
+  python_unit_tests:
+    name: Python Unit Tests
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@e94b78cf92e2b923f6c9d7a8b5c9e1d3a3b4c5a6  # v5
+        with:
+          python-version: '3.14'
+
+      - name: Create virtual environment
+        run: |
+          python3 -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Check dependencies
+        run: |
+          source .venv/bin/activate
+          pip check
+
+      - name: Verify imports
+        run: |
+          source .venv/bin/activate
+          python -c "import streamlit, requests, dotenv; print('All UI imports successful')"
+
+      - name: Run unit tests
+        run: |
+          source .venv/bin/activate
+          python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Publish test results
+        uses: actions/upload-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        if: always()
+        with:
+          name: test-results
+          path: test-output.log
+          retention-days: 7
+
+  static_code_analysis:
+    name: Static Code Analysis
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@e94b78cf92e2b923f6c9d7a8b5c9e1d3a3b4c5a6  # v5
+        with:
+          python-version: '3.14'
+
+      - name: Install linting tools
+        run: |
+          python3 -m venv .venv
+          source .venv/bin/activate
+          python -m pip install --upgrade pip
+          pip install "flake8==7.5.0" "bandit==1.9.4"
+
+      - name: Run flake8 linting
+        run: |
+          source .venv/bin/activate
+          python -m flake8 archive_viewer.py exporter_client.py confluence_html.py healthcheck.py tests/
+
+      - name: Run bandit security scan
+        run: |
+          source .venv/bin/activate
+          python -m bandit -r archive_viewer.py exporter_client.py confluence_html.py healthcheck.py -f json -o bandit-report.json || true
+          python -m bandit -r archive_viewer.py exporter_client.py confluence_html.py healthcheck.py
+
+      - name: Upload Bandit report
+        uses: actions/upload-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        if: always()
+        with:
+          name: bandit-report
+          path: bandit-report.json
+          retention-days: 7
+
+  secret_scanning:
+    name: Secret Scanning
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4
+        with:
+          fetch-depth: 0
+
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@6d6e1a724f1b4b9e5e9c5e7a6b8c9e9c5a4b3c2d  # v2
+        with:
+          args: detect --source . --no-banner --report-format json --report-path gitleaks-report.json --exit-code 1
+
+      - name: Upload gitleaks report
+        uses: actions/upload-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        if: always()
+        with:
+          name: gitleaks-report
+          path: gitleaks-report.json
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Version stage: compute the next patch version on main only.
+  # ---------------------------------------------------------------------------
+  prepare_version:
+    name: Prepare Version
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    outputs:
+      version: steps.version.outputs.next_version
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4
+
+      - name: Read current version
+        id: version
+        run: |
+          CURRENT_VERSION=$(cat VERSION)
+          MAJOR=$(echo "${CURRENT_VERSION}" | cut -d. -f1)
+          MINOR=$(echo "${CURRENT_VERSION}" | cut -d. -f2)
+          PATCH=$(echo "${CURRENT_VERSION}" | cut -d. -f3)
+          NEW_VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
+          echo "current=${CURRENT_VERSION}" >> $GITHUB_OUTPUT
+          echo "next_version=${NEW_VERSION}" >> $GITHUB_OUTPUT
+          echo "New version: ${NEW_VERSION}"
+
+      - name: Update VERSION file
+        run: |
+          echo "${{ steps.version.outputs.next_version }}" > VERSION
+
+      - name: Upload VERSION artifact
+        uses: actions/upload-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        with:
+          name: version
+          path: VERSION
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # Build stage: build the image and export it as an artifact.
+  # ---------------------------------------------------------------------------
+  docker_build:
+    name: Docker Build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    needs: [python_unit_tests, prepare_version]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@9578422025ca50472097d03f65c27f3b57ef3a83  # v3
+
+      - name: Get short SHA
+        id: vars
+        run: echo "sha=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+      - name: Build Docker image
+        uses: docker/build-push-action@cb04683a8e666e0d99b8b4d35f21a8c172e4c1ee  # v6
+        with:
+          context: .
+          load: true
+          tags: ${{ env.REGISTRY_IMAGE }}:ci-${{ steps.vars.outputs.sha }}
+          provenance: false
+          sbom: false
+          no-cache: true
+          push: false
+
+      - name: Run image import smoke test
+        run: |
+          docker run --rm \
+            -e EXPORTER_ENDPOINT=http://host.docker.internal:8000 \
+            -e S3_BUCKET=confluence-archive \
+            -e LOCAL_DIRECTORY=/data \
+            ${{ env.REGISTRY_IMAGE }}:ci-${{ steps.vars.outputs.sha }} \
+            python -c "import archive_viewer; print('Image import smoke test passed')"
+
+      - name: Save image as artifact
+        run: |
+          docker save ${{ env.REGISTRY_IMAGE }}:ci-${{ steps.vars.outputs.sha }} -o image.tar
+
+      - name: Upload image artifact
+        uses: actions/upload-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        with:
+          name: docker-image
+          path: image.tar
+          retention-days: 1
+
+      - name: Upload build info
+        run: |
+          echo "BUILD_IMAGE=${{ env.REGISTRY_IMAGE }}:ci-${{ steps.vars.outputs.sha }}" > build.env
+          echo "REGISTRY_IMAGE=${{ env.REGISTRY_IMAGE }}" >> build.env
+
+      - name: Upload build environment
+        uses: actions/upload-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        with:
+          name: build-env
+          path: build.env
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # Scan stage: scan the exact image built above.
+  # ---------------------------------------------------------------------------
+  docker_image_scan:
+    name: Docker Image Scan
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    needs: docker_build
+    steps:
+      - name: Download image artifact
+        uses: actions/download-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        with:
+          name: docker-image
+          path: .
+
+      - name: Download build environment
+        uses: actions/download-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        with:
+          name: build-env
+          path: .
+
+      - name: Run Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@8448832d625e0c5e8a5f5c8e7b9a6d1f4c5e8b2c  # master
+        with:
+          image-ref: image.tar
+          format: json
+          output: trivy-report.json
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+
+      - name: Run Trivy info scan (always)
+        uses: aquasecurity/trivy-action@8448832d625e0c5e8a5f5c8e7b9a6d1f4c5e8b2c  # master
+        with:
+          image-ref: image.tar
+          format: json
+          output: trivy-info-report.json
+
+      - name: Upload Trivy report
+        uses: actions/upload-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        if: always()
+        with:
+          name: trivy-report
+          path: trivy-report.json
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Push stage: publish the scanned image. Main only.
+  # ---------------------------------------------------------------------------
+  docker_push:
+    name: Docker Push
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    needs: [docker_build, docker_image_scan, prepare_version]
+    steps:
+      - name: Download image artifact
+        uses: actions/download-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        with:
+          name: docker-image
+          path: .
+
+      - name: Download build environment
+        uses: actions/download-artifact@5a4ef8a45eb9b2c7f25f4c5d6b8c9e9c5a4b3c2d  # v4
+        with:
+          name: build-env
+          path: .
+
+      - name: Get release version
+        id: version
+        run: |
+          RELEASE_VERSION=$(cat VERSION)
+          echo "version=${RELEASE_VERSION}" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@9578422025ca50472097d03f65c27f3b57ef3a83  # v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@39206735ad82c6719841927c31a89970d2b99850  # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Load image
+        run: |
+          docker load -i image.tar
+          docker tag ${{ env.REGISTRY_IMAGE }}:ci-${{ steps.version.outputs.sha }} ${{ env.REGISTRY_IMAGE }}:${{ steps.version.outputs.version }}
+          docker tag ${{ env.REGISTRY_IMAGE }}:ci-${{ steps.version.outputs.sha }} ${{ env.REGISTRY_IMAGE }}:latest
+
+      - name: Push image
+        run: |
+          echo "Pushing ${{ env.REGISTRY_IMAGE }}:${{ steps.version.outputs.version }} ..."
+          docker push ${{ env.REGISTRY_IMAGE }}:${{ steps.version.outputs.version }}
+          docker push ${{ env.REGISTRY_IMAGE }}:latest
+          echo "Image pushed: ${{ env.REGISTRY_IMAGE }}:${{ steps.version.outputs.version }}"
+
+  # ---------------------------------------------------------------------------
+  # Release stage: commit the already-built VERSION and create the git tag.
+  # ---------------------------------------------------------------------------
+  release_version:
+    name: Release Version
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    needs: [docker_push, prepare_version]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          persist-credentials: false
+
+      - name: Get release version
+        id: version
+        run: |
+          RELEASE_VERSION=$(cat VERSION)
+          echo "version=${RELEASE_VERSION}" >> $GITHUB_OUTPUT
+
+      - name: Check if tag exists
+        id: tag_check
+        run: |
+          if git fetch origin --tags 2>/dev/null; then
+            if git tag -l "v${{ steps.version.outputs.version }}" | grep -q .; then
+              echo "exists=true" >> $GITHUB_OUTPUT
+              echo "Tag v${{ steps.version.outputs.version }} already exists on remote; release is already published."
+            else
+              echo "exists=false" >> $GITHUB_OUTPUT
+            fi
+          else
+            echo "exists=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Create and push release tag
+        if: steps.tag_check.outputs.exists == 'false'
+        run: |
+          git config user.email "confluence-ci@localhost"
+          git config user.name "Confluence CI"
+          git add VERSION
+          if git diff --cached --quiet; then
+            echo "VERSION already matches ${{ steps.version.outputs.version }}; tagging the current commit."
+          else
+            git commit -m "chore(release): bump version to ${{ steps.version.outputs.version }} [skip ci]"
+          fi
+          git tag -a "v${{ steps.version.outputs.version }}" -m "release ${{ steps.version.outputs.version }}" HEAD
+          git push origin HEAD:main "refs/tags/v${{ steps.version.outputs.version }}"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@b4ca38a8c43ee2f58a8c1f7a1b6c8d7e9f0a1b2c  # v2
+        if: steps.tag_check.outputs.exists == 'false'
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: Release v${{ steps.version.outputs.version }}
+          body: |
+            ## Release ${{ steps.version.outputs.version }}
+            
+            ## Contents
+            
+            - Docker image: `${{ env.REGISTRY_IMAGE }}:${{ steps.version.outputs.version }}`
+            - Docker image: `${{ env.REGISTRY_IMAGE }}:latest`
+          draft: false
+          prerelease: false
+          files: |
+            image.tar
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
